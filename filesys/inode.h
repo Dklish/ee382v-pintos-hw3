@@ -6,6 +6,7 @@
 
 #include "devices/block.h"
 #include "filesys/off_t.h"
+#include "threads/synch.h"
 
 struct bitmap;
 
@@ -15,7 +16,8 @@ struct inode_disk {
     block_sector_t start;       /* First data sector. */
     off_t          length;      /* File size in bytes. */
     unsigned       magic;       /* Magic number. */
-    uint32_t       unused[125]; /* Not used. */
+    uint32_t       is_dir;      /* 1 if this inode is a directory. */
+    uint32_t       unused[124]; /* Not used. */
 };
 
 /* In-memory inode. */
@@ -25,16 +27,19 @@ struct inode {
     int               open_cnt;       /* Number of openers. */
     bool              removed;        /* True if deleted, false otherwise. */
     int               deny_write_cnt; /* 0: writes ok, >0: deny writes. */
+    struct lock       dir_lock;       /* Serializes directory operations. */
     struct inode_disk data;           /* Inode content. */
 };
 
 void inode_init(void);
-bool inode_create(block_sector_t, off_t);
+bool inode_create(block_sector_t, off_t, bool is_dir);
 struct inode *inode_open(block_sector_t);
 struct inode *inode_reopen(struct inode *);
 block_sector_t inode_get_inumber(const struct inode *);
 void inode_close(struct inode *);
 void inode_remove(struct inode *);
+bool inode_is_removed(const struct inode *);
+bool inode_is_dir(const struct inode *);
 off_t inode_read_at(struct inode *, void *, off_t size, off_t offset);
 off_t inode_write_at(struct inode *, const void *, off_t size, off_t offset);
 void inode_deny_write(struct inode *);

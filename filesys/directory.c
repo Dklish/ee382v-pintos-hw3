@@ -3,16 +3,29 @@
 #include <string.h>
 
 #include "filesys/directory.h"
+#include "filesys/file.h"
 #include "filesys/filesys.h"
 #include "filesys/inode.h"
 #include "threads/malloc.h"
 
 /* Creates a directory with space for ENTRY_CNT entries in the
- * given SECTOR.  Returns true if successful, false on failure. */
+ * given SECTOR, with "." and ".." entries pointing at itself and
+ * PARENT.  Returns true if successful, false on failure. */
 bool
-dir_create(block_sector_t sector, size_t entry_cnt)
+dir_create(block_sector_t sector, size_t entry_cnt, block_sector_t parent)
 {
-    return inode_create(sector, entry_cnt * sizeof(struct dir_entry));
+    struct dir *dir;
+    bool success;
+
+    if (!inode_create(sector, entry_cnt * sizeof(struct dir_entry), true)) {
+        return false;
+    }
+    dir = dir_open(inode_open(sector));
+    success = (dir != NULL
+               && dir_add(dir, ".", sector)
+               && dir_add(dir, "..", parent));
+    dir_close(dir);
+    return success;
 }
 
 /* Opens and returns the directory for the given INODE, of which
@@ -109,11 +122,13 @@ dir_lookup(const struct dir *dir, const char *name,
     ASSERT(dir != NULL);
     ASSERT(name != NULL);
 
-    if (lookup(dir, name, &e, NULL)) {
+    lock_acquire(&dir->inode->dir_lock);
+    if (!inode_is_removed(dir->inode) && lookup(dir, name, &e, NULL)) {
         *inode = inode_open(e.inode_sector);
     } else {
         *inode = NULL;
     }
+    lock_release(&dir->inode->dir_lock);
 
     return *inode != NULL;
 }
@@ -139,8 +154,9 @@ dir_add(struct dir *dir, const char *name, block_sector_t inode_sector)
         return false;
     }
 
-    /* Check that NAME is not in use. */
-    if (lookup(dir, name, NULL, NULL)) {
+    /* Check that DIR still exists and NAME is not in use. */
+    lock_acquire(&dir->inode->dir_lock);
+    if (inode_is_removed(dir->inode) || lookup(dir, name, NULL, NULL)) {
         goto done;
     }
 
@@ -165,22 +181,45 @@ dir_add(struct dir *dir, const char *name, block_sector_t inode_sector)
     success = inode_write_at(dir->inode, &e, sizeof e, ofs) == sizeof e;
 
 done:
+    lock_release(&dir->inode->dir_lock);
     return success;
 }
 
-/* Removes any entry for NAME in DIR.
- * Returns true if successful, false on failure,
- * which occurs only if there is no file with the given NAME. */
+/* Returns true if DIR has no entries besides "." and "..". */
+static bool
+dir_is_empty(struct dir *dir)
+{
+    struct dir_entry e;
+    off_t ofs;
+
+    for (ofs = 0; inode_read_at(dir->inode, &e, sizeof e, ofs) == sizeof e;
+         ofs += sizeof e) {
+        if (e.in_use && strcmp(e.name, ".") && strcmp(e.name, "..")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Removes any entry for NAME in DIR.  A directory may be removed
+ * only if it is empty.
+ * Returns true if successful, false on failure. */
 bool
 dir_remove(struct dir *dir, const char *name)
 {
     struct dir_entry e;
     struct inode *inode = NULL;
+    struct dir *target = NULL;
     bool success = false;
     off_t ofs;
 
     ASSERT(dir != NULL);
     ASSERT(name != NULL);
+
+    if (!strcmp(name, ".") || !strcmp(name, "..")) {
+        return false;
+    }
+    lock_acquire(&dir->inode->dir_lock);
 
     /* Find directory entry. */
     if (!lookup(dir, name, &e, &ofs)) {
@@ -191,6 +230,19 @@ dir_remove(struct dir *dir, const char *name)
     inode = inode_open(e.inode_sector);
     if (inode == NULL) {
         goto done;
+    }
+
+    /* A directory must be empty.  Hold its lock so nothing is added
+     * to it between the check and the removal. */
+    if (inode_is_dir(inode)) {
+        target = dir_open(inode_reopen(inode));
+        if (target == NULL) {
+            goto done;
+        }
+        lock_acquire(&inode->dir_lock);
+        if (!dir_is_empty(target)) {
+            goto done;
+        }
     }
 
     /* Erase directory entry. */
@@ -204,13 +256,20 @@ dir_remove(struct dir *dir, const char *name)
     success = true;
 
 done:
+    if (target != NULL) {
+        if (lock_held_by_current_thread(&inode->dir_lock)) {
+            lock_release(&inode->dir_lock);
+        }
+        dir_close(target);
+    }
     inode_close(inode);
+    lock_release(&dir->inode->dir_lock);
     return success;
 }
 
 /* Reads the next directory entry in DIR and stores the name in
  * NAME.  Returns true if successful, false if the directory
- * contains no more entries. */
+ * contains no more entries.  Skips "." and "..". */
 bool
 dir_readdir(struct dir *dir, char name[NAME_MAX + 1])
 {
@@ -218,7 +277,23 @@ dir_readdir(struct dir *dir, char name[NAME_MAX + 1])
 
     while (inode_read_at(dir->inode, &e, sizeof e, dir->pos) == sizeof e) {
         dir->pos += sizeof e;
-        if (e.in_use) {
+        if (e.in_use && strcmp(e.name, ".") && strcmp(e.name, "..")) {
+            strlcpy(name, e.name, NAME_MAX + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Like dir_readdir(), but for a directory opened as FILE, using
+ * and advancing the file's position. */
+bool
+dir_readdir_file(struct file *file, char name[NAME_MAX + 1])
+{
+    struct dir_entry e;
+
+    while (file_read(file, &e, sizeof e) == sizeof e) {
+        if (e.in_use && strcmp(e.name, ".") && strcmp(e.name, "..")) {
             strlcpy(name, e.name, NAME_MAX + 1);
             return true;
         }

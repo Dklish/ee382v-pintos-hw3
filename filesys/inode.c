@@ -46,11 +46,11 @@ inode_init(void)
 
 /* Initializes an inode with LENGTH bytes of data and
  * writes the new inode to sector SECTOR on the file system
- * device.
+ * device.  IS_DIR marks it as a directory.
  * Returns true if successful.
  * Returns false if memory or disk allocation fails. */
 bool
-inode_create(block_sector_t sector, off_t length)
+inode_create(block_sector_t sector, off_t length, bool is_dir)
 {
     struct inode_disk *disk_inode = NULL;
     bool success = false;
@@ -66,6 +66,7 @@ inode_create(block_sector_t sector, off_t length)
         size_t sectors = bytes_to_sectors(length);
         disk_inode->length = length;
         disk_inode->magic = INODE_MAGIC;
+        disk_inode->is_dir = is_dir;
         if (free_map_allocate(sectors, &disk_inode->start)) {
             block_write(fs_device, sector, disk_inode);
             if (sectors > 0) {
@@ -114,6 +115,7 @@ inode_open(block_sector_t sector)
     inode->open_cnt = 1;
     inode->deny_write_cnt = 0;
     inode->removed = false;
+    lock_init(&inode->dir_lock);
     block_read(fs_device, inode->sector, &inode->data);
     return inode;
 }
@@ -169,6 +171,20 @@ inode_remove(struct inode *inode)
 {
     ASSERT(inode != NULL);
     inode->removed = true;
+}
+
+/* Returns true if INODE has been removed. */
+bool
+inode_is_removed(const struct inode *inode)
+{
+    return inode->removed;
+}
+
+/* Returns true if INODE is a directory. */
+bool
+inode_is_dir(const struct inode *inode)
+{
+    return inode->data.is_dir;
 }
 
 /* Reads SIZE bytes from INODE into BUFFER, starting at position OFFSET.
