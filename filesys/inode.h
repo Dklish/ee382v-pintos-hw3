@@ -34,6 +34,10 @@ struct inode {
     int               deny_write_cnt; /* 0: writes ok, >0: deny writes. */
     struct lock       dir_lock;       /* Serializes directory operations. */
     struct lock       grow_lock;      /* Held while extending the file. */
+    struct lock       cache_lock;     /* Protects the three fields below. */
+    block_sector_t    cache_sector;   /* Sector in CACHE, or -1 if empty. */
+    unsigned          cache_gen;      /* Bumped by every write. */
+    uint8_t           cache[BLOCK_SECTOR_SIZE];
     struct inode_disk data;           /* Inode content. */
 };
 

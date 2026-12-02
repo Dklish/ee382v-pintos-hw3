@@ -197,6 +197,57 @@ free_all(struct inode_disk *d)
     free_map_release(d->doubly, 1);
 }
 
+/* One-sector read cache per open inode.
+ *
+ * A reader that misses notes cache_gen, reads the disk without the lock,
+ * then installs the sector only if no write happened meanwhile (the
+ * generation is unchanged), so a slow reader never caches stale data. */
+
+/* Copies SIZE bytes at OFS of SECTOR into DST if SECTOR is cached.
+ * On a miss, stores the current generation in *GEN and returns false. */
+static bool
+cache_get(struct inode *inode, block_sector_t sector, void *dst,
+          int ofs, int size, unsigned *gen)
+{
+    bool hit;
+
+    lock_acquire(&inode->cache_lock);
+    hit = inode->cache_sector == sector;
+    if (hit) {
+        memcpy(dst, inode->cache + ofs, size);
+    }
+    *gen = inode->cache_gen;
+    lock_release(&inode->cache_lock);
+    return hit;
+}
+
+/* caches DATA as the contents of SECTOR, unless a write happened since
+ * the reader saw generation GEN */
+static void
+cache_put(struct inode *inode, block_sector_t sector, const void *data,
+          unsigned gen)
+{
+    lock_acquire(&inode->cache_lock);
+    if (inode->cache_gen == gen) {
+        memcpy(inode->cache, data, BLOCK_SECTOR_SIZE);
+        inode->cache_sector = sector;
+    }
+    lock_release(&inode->cache_lock);
+}
+
+/* called after DATA was written to SECTOR: refreshes the cached copy if
+ * it is that sector, and bumps the generation so in-flight misses are not installed */
+static void
+cache_written(struct inode *inode, block_sector_t sector, const void *data)
+{
+    lock_acquire(&inode->cache_lock);
+    inode->cache_gen++;
+    if (inode->cache_sector == sector) {
+        memcpy(inode->cache, data, BLOCK_SECTOR_SIZE);
+    }
+    lock_release(&inode->cache_lock);
+}
+
 /* List of open inodes, so that opening a single inode twice
  * returns the same `struct inode'. */
 static struct list open_inodes;
@@ -282,6 +333,9 @@ inode_open(block_sector_t sector)
     inode->removed = false;
     lock_init(&inode->dir_lock);
     lock_init(&inode->grow_lock);
+    lock_init(&inode->cache_lock);
+    inode->cache_sector = -1;
+    inode->cache_gen = 0;
     block_read(fs_device, inode->sector, &inode->data);
     lock_release(&open_inodes_lock);
     return inode;
@@ -390,16 +444,22 @@ inode_read_at(struct inode *inode, void *buffer_, off_t size, off_t offset)
             /* Read full sector directly into caller's buffer. */
             block_read(fs_device, sector_idx, buffer + bytes_read);
         } else {
-            /* Read sector into bounce buffer, then partially copy
-             * into caller's buffer. */
-            if (bounce == NULL) {
-                bounce = malloc(BLOCK_SECTOR_SIZE);
+            /* Partial sector: serve it from the cache if possible,
+             * otherwise read it into a bounce buffer and cache it. */
+            unsigned gen;
+
+            if (!cache_get(inode, sector_idx, buffer + bytes_read,
+                           sector_ofs, chunk_size, &gen)) {
                 if (bounce == NULL) {
-                    break;
+                    bounce = malloc(BLOCK_SECTOR_SIZE);
+                    if (bounce == NULL) {
+                        break;
+                    }
                 }
+                block_read(fs_device, sector_idx, bounce);
+                memcpy(buffer + bytes_read, bounce + sector_ofs, chunk_size);
+                cache_put(inode, sector_idx, bounce, gen);
             }
-            block_read(fs_device, sector_idx, bounce);
-            memcpy(buffer + bytes_read, bounce + sector_ofs, chunk_size);
         }
 
         /* Advance. */
@@ -430,6 +490,7 @@ inode_write_at(struct inode *inode, const void *buffer_, off_t size,
     uint8_t *bounce = NULL;
     off_t end = offset + size;
     off_t limit;
+    off_t fresh = 0;     /* Sectors at or past this offset are new zeros. */
     bool growing = false;
 
     if (inode->deny_write_cnt || size <= 0) {
@@ -441,12 +502,15 @@ inode_write_at(struct inode *inode, const void *buffer_, off_t size,
         lock_acquire(&inode->grow_lock);
         limit = inode_length(inode); /* Another writer may have grown it. */
         if (end > limit) {
+            fresh = ROUND_UP(limit, BLOCK_SECTOR_SIZE);
             growing = extend(&inode->data, end);
             if (growing) {
                 limit = end;
+            } else {
+                /* Record what was allocated, so free_all() finds it.  On
+                 * success the inode is written once, at the end. */
+                block_write(fs_device, inode->sector, &inode->data);
             }
-            /* Record new pointers even on failure, so free_all() sees them. */
-            block_write(fs_device, inode->sector, &inode->data);
         }
         if (!growing) {
             lock_release(&inode->grow_lock);
@@ -479,7 +543,10 @@ inode_write_at(struct inode *inode, const void *buffer_, off_t size,
         if (sector_ofs == 0 && chunk_size == BLOCK_SECTOR_SIZE) {
             /* Write full sector directly to disk. */
             block_write(fs_device, sector_idx, buffer + bytes_written);
+            cache_written(inode, sector_idx, buffer + bytes_written);
         } else {
+            unsigned gen;
+
             /* We need a bounce buffer. */
             if (bounce == NULL) {
                 bounce = malloc(BLOCK_SECTOR_SIZE);
@@ -489,15 +556,21 @@ inode_write_at(struct inode *inode, const void *buffer_, off_t size,
             }
 
             /* If the sector contains data before or after the chunk
-             * we're writing, then we need to read in the sector
-             * first.  Otherwise we start with a sector of all zeros. */
-            if (sector_ofs > 0 || chunk_size < sector_left) {
-                block_read(fs_device, sector_idx, bounce);
+             * we're writing, start from its current contents: the
+             * cached copy, or the disk.  A sector this write just
+             * allocated, or a fully overwritten one, starts as zeros. */
+            if ((sector_ofs > 0 || chunk_size < sector_left)
+                && !(growing && offset - sector_ofs >= fresh)) {
+                if (!cache_get(inode, sector_idx, bounce, 0,
+                               BLOCK_SECTOR_SIZE, &gen)) {
+                    block_read(fs_device, sector_idx, bounce);
+                }
             } else {
                 memset(bounce, 0, BLOCK_SECTOR_SIZE);
             }
             memcpy(bounce + sector_ofs, buffer + bytes_written, chunk_size);
             block_write(fs_device, sector_idx, bounce);
+            cache_written(inode, sector_idx, bounce);
         }
 
         /* Advance. */
