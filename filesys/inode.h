@@ -10,14 +10,19 @@
 
 struct bitmap;
 
+/* Block pointers in an inode: 124 direct, then one double-indirect. */
+#define DIRECT_CNT 124
+
 /* On-disk inode.
- * Must be exactly BLOCK_SECTOR_SIZE bytes long. */
+ * Must be exactly BLOCK_SECTOR_SIZE bytes long.
+ * A pointer of 0 means "not allocated"; sector 0 holds the free map,
+ * so it is never a data sector. */
 struct inode_disk {
-    block_sector_t start;       /* First data sector. */
-    off_t          length;      /* File size in bytes. */
-    unsigned       magic;       /* Magic number. */
-    uint32_t       is_dir;      /* 1 if this inode is a directory. */
-    uint32_t       unused[124]; /* Not used. */
+    off_t          length;             /* File size in bytes. */
+    unsigned       magic;              /* Magic number. */
+    uint32_t       is_dir;             /* 1 if this inode is a directory. */
+    block_sector_t direct[DIRECT_CNT]; /* First 62 KB of data. */
+    block_sector_t doubly;             /* Index of indexes for the rest. */
 };
 
 /* In-memory inode. */
@@ -28,6 +33,7 @@ struct inode {
     bool              removed;        /* True if deleted, false otherwise. */
     int               deny_write_cnt; /* 0: writes ok, >0: deny writes. */
     struct lock       dir_lock;       /* Serializes directory operations. */
+    struct lock       grow_lock;      /* Held while extending the file. */
     struct inode_disk data;           /* Inode content. */
 };
 
