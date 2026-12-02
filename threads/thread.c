@@ -310,17 +310,20 @@ thread_exit(void)
 {
     ASSERT(!intr_context());
 
-#ifdef USERPROG
-    process_exit();
-#endif
-
 #ifdef FILESYS
+    /* Close the working directory before process_exit() wakes our
+     * parent: once the parent runs, the kernel may shut the file system
+     * down, and closing a removed directory writes the free map. */
     if (thread_current()->cwd != NULL) {
         lock_acquire(&filesys_lock);
         dir_close(thread_current()->cwd);
         thread_current()->cwd = NULL;
         lock_release(&filesys_lock);
     }
+#endif
+
+#ifdef USERPROG
+    process_exit();
 #endif
 
     /* Remove thread from all threads list, set our status to dying,
