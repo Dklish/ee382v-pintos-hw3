@@ -107,6 +107,11 @@ struct thread {
     struct file  *exec_file;  /* My executable, held open to deny writes. */
 #endif
 
+#ifdef FILESYS
+    /* Owned by filesys/filesys.c. */
+    struct dir *cwd; /* Working directory; NULL means the root. */
+#endif
+
     /* Owned by thread.c. */
     unsigned magic; /* Detects stack overflow. */
 };

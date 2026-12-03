@@ -15,6 +15,10 @@
 #ifdef USERPROG
 #include "userprog/process.h"
 #endif
+#ifdef FILESYS
+#include "filesys/directory.h"
+#include "userprog/syscall.h"
+#endif
 
 #include <log.h>
 
@@ -198,6 +202,15 @@ thread_create(const char *name, int priority,
     init_thread(t, name, priority);
     tid = t->tid = allocate_tid();
 
+#ifdef FILESYS
+    /* A new thread starts in its creator's working directory. */
+    if (thread_current()->cwd != NULL) {
+        lock_acquire(&filesys_lock);
+        t->cwd = dir_reopen(thread_current()->cwd);
+        lock_release(&filesys_lock);
+    }
+#endif
+
     /* Stack frame for kernel_thread(). */
     kf = alloc_frame(t, sizeof *kf);
     kf->eip = NULL;
@@ -296,6 +309,18 @@ void
 thread_exit(void)
 {
     ASSERT(!intr_context());
+
+#ifdef FILESYS
+    /* Close the working directory before process_exit() wakes our
+     * parent: once the parent runs, the kernel may shut the file system
+     * down, and closing a removed directory writes the free map. */
+    if (thread_current()->cwd != NULL) {
+        lock_acquire(&filesys_lock);
+        dir_close(thread_current()->cwd);
+        thread_current()->cwd = NULL;
+        lock_release(&filesys_lock);
+    }
+#endif
 
 #ifdef USERPROG
     process_exit();

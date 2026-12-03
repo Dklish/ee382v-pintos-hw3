@@ -3,8 +3,10 @@
 
 #include "devices/input.h"
 #include "devices/shutdown.h"
+#include "filesys/directory.h"
 #include "filesys/file.h"
 #include "filesys/filesys.h"
+#include "filesys/inode.h"
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
@@ -138,7 +140,7 @@ sys_read(int fd, uint8_t *buf, unsigned size)
         return size;
     }
     file = fd_file(fd);
-    if (file == NULL) {
+    if (file == NULL || inode_is_dir(file_get_inode(file))) {
         return -1;
     }
     lock_acquire(&filesys_lock);
@@ -159,7 +161,7 @@ sys_write(int fd, const void *buf, unsigned size)
         return size;
     }
     file = fd_file(fd);
-    if (file == NULL) {
+    if (file == NULL || inode_is_dir(file_get_inode(file))) {
         return -1;
     }
     lock_acquire(&filesys_lock);
@@ -172,6 +174,7 @@ static void
 syscall_handler(struct intr_frame *f)
 {
     const char *name;
+    char *buf;
     struct file *file;
     int fd;
 
@@ -196,7 +199,7 @@ syscall_handler(struct intr_frame *f)
         name = (const char *)get_arg(f, 1);
         check_string(name);
         lock_acquire(&filesys_lock);
-        f->eax = filesys_create(name, get_arg(f, 2));
+        f->eax = filesys_create(name, get_arg(f, 2), false);
         lock_release(&filesys_lock);
         break;
 
@@ -260,6 +263,44 @@ syscall_handler(struct intr_frame *f)
             lock_release(&filesys_lock);
             thread_current()->fds[fd] = NULL;
         }
+        break;
+
+    case SYS_CHDIR:
+        name = (const char *)get_arg(f, 1);
+        check_string(name);
+        lock_acquire(&filesys_lock);
+        f->eax = filesys_chdir(name);
+        lock_release(&filesys_lock);
+        break;
+
+    case SYS_MKDIR:
+        name = (const char *)get_arg(f, 1);
+        check_string(name);
+        lock_acquire(&filesys_lock);
+        f->eax = filesys_create(name, 0, true);
+        lock_release(&filesys_lock);
+        break;
+
+    case SYS_READDIR:
+        file = fd_file(get_arg(f, 1));
+        buf = (char *)get_arg(f, 2);
+        check_buffer(buf, NAME_MAX + 1);
+        f->eax = false;
+        if (file != NULL && inode_is_dir(file_get_inode(file))) {
+            lock_acquire(&filesys_lock);
+            f->eax = dir_readdir_file(file, buf);
+            lock_release(&filesys_lock);
+        }
+        break;
+
+    case SYS_ISDIR:
+        file = fd_file(get_arg(f, 1));
+        f->eax = file != NULL && inode_is_dir(file_get_inode(file));
+        break;
+
+    case SYS_INUMBER:
+        file = fd_file(get_arg(f, 1));
+        f->eax = file != NULL ? (int)inode_get_inumber(file_get_inode(file)) : -1;
         break;
 
     default:
