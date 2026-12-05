@@ -8,8 +8,8 @@
 
 >> Fill in the names and email addresses of your group members.
 
-FirstName LastName <email@utexas.edu>
-FirstName LastName <email@utexas.edu>
+Diego Klish dsk947@my.utexas.edu 
+Eduardo Rosales er36268@my.utexas.edu
 
 ---- PRELIMINARIES ----
 
@@ -28,9 +28,52 @@ FirstName LastName <email@utexas.edu>
 >> A1: Copy here the declaration of each new or changed `struct' or
 >> `struct' member, global or static variable, `typedef', or
 >> enumeration.  Identify the purpose of each in 25 words or less.
+  
+in inode.h
+
+  #define DIRECT_CNT 124
+ 
+    struct inode_disk {
+        off_t          length;             /* File size in bytes. */
+        unsigned       magic;              /* Magic number. */
+        uint32_t       is_dir;             /* 1 if this inode is a directory. */
+        block_sector_t direct[DIRECT_CNT]; /* First 62 KB of data. */
+        block_sector_t doubly;             /* Index of indexes for the rest. */
+    };
+ 
+Replaces the single extent with 124 direct pointers and one doubly
+indirect pointer.
+ 
+Added to struct inode:
+ 
+    struct lock    grow_lock;    /* Held while extending the file. */
+    struct lock    cache_lock;   /* Protects the three fields below. */
+    block_sector_t cache_sector; /* Sector in CACHE, or -1 if empty. */
+    unsigned       cache_gen;    /* Bumped by every write. */
+    uint8_t        cache[BLOCK_SECTOR_SIZE];
+ 
+grow_lock makes extending writers take turns; the rest is a one-sector
+read cache per open inode that avoids rereading a partly accessed sector.
+ 
+In filesys/inode.c:
+ 
+    static struct lock open_inodes_lock;
+ 
+Protects the open inode list and every inode's open_cnt.
+ 
+In filesys/free-map.c:
+ 
+    static struct lock free_map_lock;
+ 
+Protects the free map bitmap and its file during allocation and release.
+ 
 
 >> A2: What is the maximum size of a file supported by your inode
 >> structure?  Show your work.
+
+124 direct sectors plus one doubly indirect block of 128 index blocks
+of 128 sectors each: 124 + 128 * 128 = 16,508 sectors, and
+16,508 * 512 bytes = 8,452,096 bytes or 8.06 MB 
 
 ---- RATIONALE ----
 
@@ -39,6 +82,14 @@ FirstName LastName <email@utexas.edu>
 >> indirect blocks?  If not, why did you choose an alternative inode
 >> structure, and what advantages and disadvantages does your
 >> structure have, compared to a multilevel index?
+
+Yes, 124 direct pointers fill the sector after the length, magic and 
+is_dir fields, so files up to 62 KB need no index reads. One doubly 
+indirect block reaches past 8 MB, which the partition 
+size requires. We left out a single indirect block since it would result 
+in only covering the next 64 KB, and leaving it out keeps one lookup path. 
+The cost as a result is that any block past 62 KB takes two index reads 
+instead of one for that next 64 KB.
 
                             SUBDIRECTORIES
                             ==============
@@ -49,15 +100,61 @@ FirstName LastName <email@utexas.edu>
 >> `struct' member, global or static variable, `typedef', or
 >> enumeration.  Identify the purpose of each in 25 words or less.
 
+in inode.h 
+
+     struct dir *cwd;   /* Working directory; NULL means the root. */
+ 
+Each process's current directory; relative paths start here and children
+inherit it.
+ 
+In filesys/inode.h (struct inode_disk):
+ 
+    uint32_t is_dir;   /* 1 if this inode is a directory. */
+ 
+Marks directory inodes on disk so open, remove, isdir and readdir can
+tell directories from files.
+ 
+In filesys/inode.h (struct inode):
+ 
+    struct lock dir_lock;   /* Serializes directory operations. */
+ 
+Makes lookup, add and remove on one directory atomic, so two creates of
+the same name cannot both succeed.
+
 ---- ALGORITHMS ----
 
 >> B2: Describe your code for traversing a user-specified path.  How
 >> do traversals of absolute and relative paths differ?
 
+For traversing a user specified path we start with resolve() in filesys.c 
+which starts at the root if the path begins with '/' and at a reopened 
+copy of the working directory otherwise that starting point is the only 
+difference between absolute and relative paths. It splits a copy of the 
+path on '/' with strtok_r(), so repeated slashes collapse, and for every
+component except the last it looks the name up in the current
+directory, requires a directory, opens it and closes the previous one.
+It returns the open parent directory and the last component's name, or
+"." when the path names a directory itself, such as "/".  "." and ".."
+are real entries that dir_create() writes into every directory (the
+root's ".." points to itself), so they resolve as ordinary lookups.  A
+component that is too long, missing or not a directory fails the whole
+path, and lookups inside a removed directory fail, so a deleted working
+directory cannot be used.
+
 ---- RATIONALE ----
 
 >> B6: Explain why you chose to represent the current directory of a
 >> process the way you did.
+
+The working directory is an open struct dir * so holding it open keeps 
+the directory's inode from being freed and its sector reused while it 
+is someone's working directory; if it is removed, lookups and creates 
+in it fail instead of reaching whatever reused the sector.  Relative paths 
+start from the already-open directory with no extra lookups, and inheritance
+ is cheap: thread_create() reopens the parent's directory for the child,
+and thread_exit() closes it before the parent is woken. NULL means the root,
+so kernel threads and the first process need no setup.
+
 
                            SURVEY QUESTIONS
                            ================
